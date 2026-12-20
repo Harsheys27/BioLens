@@ -1,3 +1,4 @@
+import BioHero from "@/components/landing/BioHero";
 import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import ProteinViewer from "@/components/ProteinViewer";
@@ -1018,7 +1019,6 @@ function FeatureBtn({ label, title, onClick, color }: { label: string; title: st
 }
 
 function BioLensPage() {
-  const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
   const [disease, setDisease] = useState<string | null>(null);
   const [apiData, setApiData] = useState<any>(null);
@@ -1026,7 +1026,6 @@ function BioLensPage() {
   const [stats, setStats] = useState<any>(null);
   const [selectedDrug, setSelectedDrug] = useState<string | null>(null);
   const [selectedGene, setSelectedGene] = useState<string | null>(null);
-  const [typedSub, setTypedSub] = useState("");
   const [candidates, setCandidates] = useState<any[]>([]);
   const [showPatientTwin, setShowPatientTwin] = useState(false);
   const [showDrugInteraction, setShowDrugInteraction] = useState(false);
@@ -1037,26 +1036,9 @@ function BioLensPage() {
   useReveal();
 
   useEffect(() => {
-    const t = setTimeout(() => setLoading(false), 1100);
-    return () => clearTimeout(t);
-  }, []);
-
-  useEffect(() => {
     fetchStats()
       .then(setStats)
       .catch(console.error);
-  }, []);
-
-  // typewriter subtitle
-  useEffect(() => {
-    const txt = "AI-Powered Drug Repurposing Intelligence";
-    let i = 0;
-    const id = setInterval(() => {
-      i++;
-      setTypedSub(txt.slice(0, i));
-      if (i >= txt.length) clearInterval(id);
-    }, 50);
-    return () => clearInterval(id);
   }, []);
 
   const submit = async (d?: string) => {
@@ -1084,7 +1066,7 @@ function BioLensPage() {
   
         document
           .getElementById("graph-section")
-          ?.scrollIntoView({ behavior: "smooth" });
+          ?.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
       }, 250);
   
     } catch (err) {
@@ -1112,77 +1094,23 @@ function BioLensPage() {
 
   return (
     <div className="relative min-h-screen bg-aurora overflow-x-hidden">
-      {loading && <MolecularSpinner />}
-      <CustomCursor />
-      <ParticleField />
+
 
       {flash && <div className="fixed inset-0 z-[80] bg-white/80 flash-overlay pointer-events-none" />}
 
-      <StatsTicker />
 
+
+      <BioHero />
       {/* ===================== FEATURE TOOLBAR ===================== */}
-      <div className="fixed right-4 top-1/2 -translate-y-1/2 z-40 flex flex-col gap-2">
+      <div className="relative z-20 flex flex-wrap justify-end gap-2 px-6 py-3">
         <FeatureBtn label="🧬 TWIN" title="Patient Digital Twin" onClick={() => setShowPatientTwin(true)} color="#00FF88" />
         <FeatureBtn label="💊 IX" title="Drug Interactions" onClick={() => setShowDrugInteraction(true)} color="#00D4FF" />
         <FeatureBtn label="🧠 AI" title="Research Agent" onClick={() => setShowResearchAgent(true)} color="#FFB800" />
       </div>
 
-      {/* HERO */}
-      <section className="relative z-10 min-h-[92vh] flex items-center justify-center px-6">
-        <HexBorder />
-        <HeroNetwork />
-
-        <div className="relative grid lg:grid-cols-[1fr_220px] gap-8 items-center max-w-6xl w-full">
-          <div className="scanlines relative py-10">
-            <div className="flex items-center gap-3 font-mono text-[11px] text-[color:var(--bio-cyan)] tracking-[0.3em] mb-6">
-              <span className="inline-block w-2 h-2 rounded-full bg-[color:var(--bio-green)]" style={{ boxShadow: "0 0 12px #00FF88" }} />
-              v0.1 · ISMB-CANDIDATE · NEO4J + R-GCN
-            </div>
-            <h1 className="font-mono chromatic text-[clamp(64px,14vw,200px)] leading-[0.85] font-bold">
-              BioLens
-            </h1>
-            <p className="font-mono text-[color:var(--bio-cyan)] text-glow-cyan text-lg sm:text-2xl mt-4 caret">
-              {typedSub}
-            </p>
-            <p className="max-w-xl mt-6 text-sm sm:text-base text-[color:var(--muted-foreground)] leading-relaxed">
-  A biomedical knowledge graph with{" "}
-  <span className="text-[color:var(--bio-green)]">
-    {stats?.diseases ?? 0}
-  </span>{" "}
-  diseases,{" "}
-  <span className="text-[color:var(--bio-green)]">
-    {stats?.genes ?? 0}
-  </span>{" "}
-  genes,{" "}
-  <span className="text-[color:var(--bio-cyan)]">
-    {stats?.drugs ?? 0}
-  </span>{" "}
-  drugs and{" "}
-  <span className="text-[color:var(--bio-cyan)]">
-    {stats?.relationships ?? 0}
-  </span>{" "}
-  relationships.
-
-  <br />
-  <br />
-
-  R-GCN at{" "}
-  <span className="text-[color:var(--bio-cyan)]">
-    AUC-ROC 0.84
-  </span>.
-  Conformal prediction.
-  LLM-generated narratives from KG paths.
-</p>
-          </div>
-
-          <div className="hidden lg:flex items-center justify-center">
-            <DNAHelix />
-          </div>
-        </div>
-      </section>
 
       {/* SEARCH */}
-      <section className="relative z-10 px-6 py-20 reveal">
+      <section id="disease-search" className="relative z-10 px-6 py-20 reveal">
         <div className="max-w-3xl mx-auto text-center">
           <div className="font-mono text-[11px] tracking-[0.3em] text-[color:var(--bio-cyan)] mb-3">// BIOTECH TERMINAL · QUERY</div>
           <h2 className="font-mono text-3xl sm:text-5xl text-glow-green mb-8">SELECT A DISEASE</h2>
@@ -1291,24 +1219,6 @@ function BioLensPage() {
           </div>
         </section>
       )}
-
-      {/* METRICS */}
-      <section className="relative z-10 px-6 py-24 reveal">
-        <div className="max-w-6xl mx-auto">
-          <div className="font-mono text-[11px] tracking-[0.3em] text-[color:var(--bio-cyan)] mb-2">// MODEL CARD</div>
-          <h2 className="font-mono text-3xl sm:text-5xl text-glow-green mb-10">PERFORMANCE</h2>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-            <Metric label="AUC-ROC" value={<CountUp to={0.84} decimals={2} />} color="#00FF88" />
-            <Metric label="AUPRC" value={<CountUp to={0.79} decimals={2} />} color="#00D4FF" />
-            <Metric label="KG NODES" value={<CountUp to={180000} />} color="#FF00AA" />
-            <Metric label="KG EDGES" value={<><CountUp to={1.4} decimals={1} />M</>} color="#9D00FF" />
-            <Metric label="DISEASES" value={<CountUp to={5} />} color="#FFB800" />
-            <Metric label="COVID-19 RETRO. HITS" value={<><CountUp to={2} />/5</>} color="#00FF88" />
-            <Metric label="CONFORMAL COVERAGE" value={<CountUp to={0.91} decimals={2} />} color="#00D4FF" />
-            <Metric label="GITHUB ★" value={<><CountUp to={400} />+</>} color="#FF00AA" />
-          </div>
-        </div>
-      </section>
 
       {/* PIPELINE */}
       <section className="relative z-10 px-6 py-24 reveal">
