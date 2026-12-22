@@ -10,6 +10,8 @@ import ResearchAgentPanel from "@/components/ResearchAgentPanel";
 import MultiomicsPanel from "@/components/MultiomicsPanel";
 import MutationPanel from "@/components/MutationPanel";
 import HowItWorks from "@/components/landing/HowItWorks";
+import About from "@/components/landing/About";
+import BioFooter from "@/components/landing/BioFooter";
 
 export const Route = createFileRoute("/")({
   component: BioLensPage,
@@ -1250,36 +1252,11 @@ function BioLensPage() {
         </div>
       </section>
 
-      {/* FOOTER */}
-      <footer className="relative z-10 px-6 py-20 border-t border-[color:var(--bio-cyan)]/20">
-        <div className="max-w-6xl mx-auto">
-          <pre className="font-mono text-[10px] sm:text-xs text-[color:var(--bio-green)] text-glow-green leading-tight overflow-x-auto">
-{`        A === T
-       /       \\
-      G         C
-     /           \\
-    T === A      G === C
-     \\           /
-      C         T
-       \\       /
-        A === G   ::  BioLens KG v0.1`}
-          </pre>
-          <div className="flex flex-wrap items-end justify-between gap-6 mt-10">
-            <div>
-              <div className="font-mono text-2xl text-glow-cyan">BioLens</div>
-              <div className="font-mono text-xs text-[color:var(--muted-foreground)] mt-1">Explainable Drug Repurposing Intelligence</div>
-            </div>
-            <div className="flex gap-4 font-mono text-xs">
-              <a href="#" className="px-3 py-2 border border-[color:var(--bio-cyan)]/40 hover:bg-[color:var(--bio-cyan)]/10">GITHUB ↗</a>
-              <a href="#" className="px-3 py-2 border border-[color:var(--bio-green)]/40 hover:bg-[color:var(--bio-green)]/10">PAPER (ISMB 2025) ↗</a>
-              <a href="#" className="px-3 py-2 border border-[color:var(--bio-magenta)]/40 hover:bg-[color:var(--bio-magenta)]/10">API ↗</a>
-            </div>
-          </div>
-          <div className="font-mono text-[10px] text-[color:var(--muted-foreground)] mt-8">
-            © {new Date().getFullYear()} BioLens · Open source · For research use only.
-          </div>
-        </div>
-      </footer>
+      {/* ABOUT */}
+<About />
+
+{/* FOOTER */}
+<BioFooter />
 
       {drugObj && disease && (
         <ExplanationPanel drug={drugObj} disease={disease} onClose={() => setSelectedDrug(null)} />
