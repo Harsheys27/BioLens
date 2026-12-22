@@ -1,9 +1,178 @@
-import { Canvas, useFrame } from '@react-three/fiber';
-import { useMemo, useRef, type RefObject } from 'react';
-import { CatmullRomCurve3, Group, Vector3, ShaderMaterial, Color, DoubleSide } from 'three';
-type Pointer = RefObject<{x:number;y:number}>;
-const vertex=`varying vec3 n; varying vec3 v; varying vec3 p; void main(){vec4 mv=modelViewMatrix*vec4(position,1.); n=normalize(normalMatrix*normal); v=normalize(-mv.xyz); p=position; gl_Position=projectionMatrix*mv;}`;
-const fragment=`varying vec3 n; varying vec3 v; varying vec3 p; uniform vec3 tint; uniform float time; void main(){vec3 N=normalize(n); vec3 V=normalize(v); float f=pow(1.-max(dot(N,V),0.),2.); float band=.5+.5*sin(N.x*9.+N.y*5.+p.y*.65+time*.15); float spec=pow(max(dot(reflect(-normalize(vec3(-.5,.8,1.)),N),V),0.),24.); vec3 c=mix(vec3(.025,.04,.18),tint,band*.72+.12); c=mix(c,vec3(.92,.96,1.),f*.8); c+=spec*.8; gl_FragColor=vec4(c,1.); #include <tonemapping_fragment>\n#include <colorspace_fragment>\n}`.replace('; #include',';\n#include');
-function pos(t:number,k:number){const a=t*Math.PI*5.2+k*Math.PI;const r=1.1+.13*Math.sin(t*14);return new Vector3(Math.cos(a)*r,(t-.5)*6.6,Math.sin(a)*r)}
-function Sculpture({pointer}:{pointer:Pointer}){const group=useRef<Group>(null);const material=useRef<ShaderMaterial>(null);const curves=useMemo(()=>[0,1].map(k=>new CatmullRomCurve3(Array.from({length:180},(_,i)=>pos(i/179,k)))),[]);const bridges=useMemo(()=>Array.from({length:28},(_,i)=>{const t=(i+.5)/28;const a=pos(t,0),b=pos(t,1);return new CatmullRomCurve3([a,a.clone().lerp(b,.5).add(new Vector3(0,.12,.16)),b])}),[]);const uniforms=useMemo(()=>({tint:{value:new Color('#526cff')},time:{value:0}}),[]);const particles=useMemo(()=>{const arr=new Float32Array(420*3);for(let i=0;i<420;i++){const a=i*2.399963;const r=2.2+1.8*((i*73%419)/419);arr[i*3]=Math.cos(a)*r;arr[i*3+1]=(i/419-.5)*9;arr[i*3+2]=Math.sin(a)*r}return arr},[]);useFrame(({clock},dt)=>{const t=clock.elapsedTime;const g=group.current;if(g){const k=1-Math.exp(-dt*2);g.rotation.y+=(t*.16+pointer.current.x*.55-g.rotation.y)*k;g.rotation.x+=(pointer.current.y*.28-g.rotation.x)*k;g.position.y=Math.sin(t*.65)*.12}if(material.current)material.current.uniforms.time.value=t});return <group rotation={[0,0,-.68]}><group ref={group}>{curves.map((c,i)=><mesh key={i}><tubeGeometry args={[c,220,.23,24,false]}/><shaderMaterial ref={i===0?material:undefined} vertexShader={vertex} fragmentShader={fragment} uniforms={uniforms} side={DoubleSide}/></mesh>)}{bridges.map((c,i)=><mesh key={i}><tubeGeometry args={[c,12,.065,8,false]}/><meshStandardMaterial color="#9daeff" metalness={.45} roughness={.24}/></mesh>)}<points><bufferGeometry><bufferAttribute attach="attributes-position" args={[particles,3]}/></bufferGeometry><pointsMaterial color="#304ffe" size={.026} transparent opacity={.48} depthWrite={false}/></points></group></group>}
-export default function HelixScene({pointer}:{pointer:Pointer}){return <Canvas camera={{position:[0,0,11],fov:42}} dpr={[1,1.6]} gl={{alpha:true,antialias:true}} fallback={<span/>}><ambientLight intensity={1.2}/><directionalLight position={[-3,5,5]} intensity={3}/><Sculpture pointer={pointer}/></Canvas>}
+import { Canvas, useFrame } from "@react-three/fiber";
+import { useMemo, useRef, type RefObject } from "react";
+import * as THREE from "three";
+
+type ProgressRef = RefObject<{ value: number }>;
+const COUNT = 6000;
+const TAU = Math.PI * 2;
+
+function createMorphTargets() {
+  const helix = new Float32Array(COUNT * 3);
+  const network = new Float32Array(COUNT * 3);
+  const rand = (n: number) => {
+    const value = Math.sin(n * 127.1 + 311.7) * 43758.5453;
+    return value - Math.floor(value);
+  };
+
+  for (let i = 0; i < COUNT; i++) {
+    const strand = i % 2;
+    const t = rand(i + 1);
+    const angle = t * Math.PI * 5.2 + strand * Math.PI;
+    const radius = 1.1 + 0.13 * Math.sin(t * 14);
+    const tubeAngle = rand(i + 901) * TAU;
+    const tubeRadius = 0.23 * Math.sqrt(rand(i + 1701));
+    const radial = radius + Math.cos(tubeAngle) * tubeRadius;
+
+    helix[i * 3] = Math.cos(angle) * radial;
+    helix[i * 3 + 1] = (t - 0.5) * 6.6 + Math.sin(tubeAngle) * tubeRadius;
+    helix[i * 3 + 2] = Math.sin(angle) * radial;
+
+    const cluster = i % 18;
+    const a = (cluster / 18) * TAU;
+    const r = 1.15 + (cluster % 3) * 0.72;
+    const spread = 0.18 + rand(i + 2401) * 0.95;
+    network[i * 3] = Math.cos(a) * r + (rand(i + 3301) - 0.5) * spread * 2;
+    network[i * 3 + 1] = Math.sin(a * 2) * 1.35 + (rand(i + 4201) - 0.5) * spread * 2;
+    network[i * 3 + 2] = Math.sin(a) * r + (rand(i + 5101) - 0.5) * spread * 2;
+  }
+  return { helix, network };
+}
+
+
+function HelixStrands({ progress }: { progress: ProgressRef }) {
+  const group = useRef<THREE.Group>(null);
+  const strandMaterial = useRef<THREE.MeshStandardMaterial>(null);
+  const bridgeMaterial = useRef<THREE.MeshStandardMaterial>(null);
+  const curves = useMemo(
+    () => [0, 1].map((strand) => new THREE.CatmullRomCurve3(
+      Array.from({ length: 180 }, (_, i) => {
+        const t = i / 179;
+        const angle = t * Math.PI * 5.2 + strand * Math.PI;
+        const radius = 1.1 + 0.13 * Math.sin(t * 14);
+        return new THREE.Vector3(Math.cos(angle) * radius, (t - 0.5) * 6.6, Math.sin(angle) * radius);
+      }),
+    )),
+    [],
+  );
+  const bridges = useMemo(
+    () => Array.from({ length: 28 }, (_, i) => {
+      const t = (i + 0.5) / 28;
+      const angle = t * Math.PI * 5.2;
+      const radius = 1.1 + 0.13 * Math.sin(t * 14);
+      const a = new THREE.Vector3(Math.cos(angle) * radius, (t - 0.5) * 6.6, Math.sin(angle) * radius);
+      const b = new THREE.Vector3(-a.x, a.y, -a.z);
+      return new THREE.CatmullRomCurve3([a, a.clone().lerp(b, 0.5).add(new THREE.Vector3(0, 0.12, 0.16)), b]);
+    }),
+    [],
+  );
+
+  useFrame(({ clock }, delta) => {
+    const fade = 1 - THREE.MathUtils.smoothstep(progress.current.value, 0.12, 0.53);
+    if (strandMaterial.current) strandMaterial.current.opacity = fade;
+    if (bridgeMaterial.current) bridgeMaterial.current.opacity = fade;
+    if (group.current) {
+      const target = clock.elapsedTime * 0.16;
+      group.current.rotation.y += (target - group.current.rotation.y) * (1 - Math.exp(-delta * 2));
+    }
+  });
+
+  return (
+    <group ref={group} rotation={[0, 0, -0.68]}>
+      {curves.map((curve, index) => (
+        <mesh key={`strand-${index}`}>
+          <tubeGeometry args={[curve, 220, 0.23, 24, false]} />
+          <meshStandardMaterial
+            ref={index === 0 ? strandMaterial : undefined}
+            color={index === 0 ? "#526cff" : "#263bba"}
+            metalness={0.78}
+            roughness={0.2}
+            transparent
+            opacity={1}
+          />
+        </mesh>
+      ))}
+      {bridges.map((curve, index) => (
+        <mesh key={`bridge-${index}`}>
+          <tubeGeometry args={[curve, 12, 0.065, 8, false]} />
+          <meshStandardMaterial
+            ref={index === 0 ? bridgeMaterial : undefined}
+            color="#9daeff"
+            metalness={0.55}
+            roughness={0.24}
+            transparent
+            opacity={1}
+          />
+        </mesh>
+      ))}
+    </group>
+  );
+}
+
+function MorphParticles({ progress }: { progress: ProgressRef }) {
+  const points = useRef<THREE.Points>(null);
+  const targets = useMemo(createMorphTargets, []);
+  const geometry = useMemo(() => {
+    const geo = new THREE.BufferGeometry();
+    const attribute = new THREE.BufferAttribute(targets.helix.slice(), 3);
+    attribute.setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute("position", attribute);
+    return geo;
+  }, [targets]);
+
+  useFrame(({ clock }, delta) => {
+    const object = points.current;
+    if (!object) return;
+    const attribute = object.geometry.getAttribute("position") as THREE.BufferAttribute;
+    const current = attribute.array as Float32Array;
+    const p = THREE.MathUtils.clamp(progress.current.value, 0, 1);
+    const morph = THREE.MathUtils.smoothstep(p, 0.2, 0.9);
+    const scatter = THREE.MathUtils.smoothstep(p, 0.16, 0.52) * (1 - THREE.MathUtils.smoothstep(p, 0.55, 0.88));
+    const time = clock.elapsedTime;
+    const ease = 1 - Math.exp(-delta * 9);
+
+    for (let i = 0; i < COUNT * 3; i += 3) {
+      const particle = i / 3;
+      const dx = Math.sin(time * 0.7 + particle * 0.017) * 0.3 * scatter;
+      const dy = Math.cos(time * 0.55 + particle * 0.013) * 0.36 * scatter;
+      const dz = Math.sin(time * 0.6 + particle * 0.021) * 0.27 * scatter;
+      const tx = THREE.MathUtils.lerp(targets.helix[i], targets.network[i], morph) + dx;
+      const ty = THREE.MathUtils.lerp(targets.helix[i + 1], targets.network[i + 1], morph) + dy;
+      const tz = THREE.MathUtils.lerp(targets.helix[i + 2], targets.network[i + 2], morph) + dz;
+      current[i] += (tx - current[i]) * ease;
+      current[i + 1] += (ty - current[i + 1]) * ease;
+      current[i + 2] += (tz - current[i + 2]) * ease;
+    }
+    attribute.needsUpdate = true;
+    object.rotation.y += (0.08 + p * 0.16) * delta;
+  });
+
+  return (
+    <points ref={points} geometry={geometry} frustumCulled={false}>
+      <pointsMaterial
+        color="#304ffe"
+        size={0.035}
+        sizeAttenuation
+        transparent
+        opacity={0.82}
+        depthWrite={false}
+        blending={THREE.AdditiveBlending}
+      />
+    </points>
+  );
+}
+
+export default function HelixScene({ progress }: { progress: ProgressRef }) {
+  return (
+    <Canvas
+      camera={{ position: [0, 0, 11], fov: 42 }}
+      dpr={[1, 1.5]}
+      gl={{ alpha: true, antialias: true, powerPreference: "high-performance" }}
+      onCreated={({ gl }) => gl.setClearColor("#f5f5f2", 0)}
+    >
+      <ambientLight intensity={1.1} />
+      <directionalLight position={[-3, 5, 5]} intensity={2.6} />
+      <HelixStrands progress={progress} />
+      <MorphParticles progress={progress} />
+    </Canvas>
+  );
+}
