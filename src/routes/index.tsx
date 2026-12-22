@@ -9,6 +9,7 @@ import DrugInteractionPanel from "@/components/DrugInteractionPanel";
 import ResearchAgentPanel from "@/components/ResearchAgentPanel";
 import MultiomicsPanel from "@/components/MultiomicsPanel";
 import MutationPanel from "@/components/MutationPanel";
+import HowItWorks from "@/components/landing/HowItWorks";
 
 export const Route = createFileRoute("/")({
   component: BioLensPage,
@@ -1093,7 +1094,7 @@ function BioLensPage() {
   const drugObj = drugs.find((d) => d.name === selectedDrug) || null;
 
   return (
-    <div className="relative min-h-screen bg-aurora overflow-x-hidden">
+    <div className="relative min-h-screen bg-aurora overflow-x-clip">
 
 
       {flash && <div className="fixed inset-0 z-[80] bg-white/80 flash-overlay pointer-events-none" />}
@@ -1101,6 +1102,8 @@ function BioLensPage() {
 
 
       <BioHero />
+
+      <HowItWorks />
       {/* ===================== FEATURE TOOLBAR ===================== */}
       <div className="relative z-20 flex flex-wrap justify-end gap-2 px-6 py-3">
         <FeatureBtn label="🧬 TWIN" title="Patient Digital Twin" onClick={() => setShowPatientTwin(true)} color="#00FF88" />
