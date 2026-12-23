@@ -1,3 +1,4 @@
+import ResearchExplorer from "@/components/explorer/ResearchExplorer";
 import BioHero from "@/components/landing/BioHero";
 import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -1023,6 +1024,9 @@ function FeatureBtn({ label, title, onClick, color }: { label: string; title: st
 
 function BioLensPage() {
   const [query, setQuery] = useState("");
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const searchLock = useRef(false);
   const [disease, setDisease] = useState<string | null>(null);
   const [apiData, setApiData] = useState<any>(null);
   const [flash, setFlash] = useState(false);
@@ -1046,39 +1050,42 @@ function BioLensPage() {
 
   const submit = async (d?: string) => {
     const target = (d || query || "").trim();
-  
-    if (!target) return;
-  
+
+    if (!target || searchLock.current) return;
+
+    searchLock.current = true;
+    setQuery(target);
+    setSearchLoading(true);
+    setSearchError(null);
+
     try {
       const data = await fetchDiseaseData(target);
-  
-      setApiData(data);
-
       const repurposeData = await fetchRepurposeData(target);
 
+      setApiData(data);
       setCandidates(repurposeData.candidates || []);
-  
-      setFlash(true);
-      setTimeout(() => setFlash(false), 700);
-  
-      setTimeout(() => {
-        setDisease(data.disease);
-        setQuery(data.disease);
-        setSelectedDrug(null);
-        setSelectedGene(null);
-  
-        document
-          .getElementById("graph-section")
-          ?.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
-      }, 250);
-  
+      setDisease(data.disease);
+      setQuery(data.disease);
+      setSelectedDrug(null);
+      setSelectedGene(null);
+
+      requestAnimationFrame(() => {
+        document.getElementById("graph-section")?.scrollIntoView({
+          behavior: window.matchMedia(
+            "(prefers-reduced-motion: reduce)"
+          ).matches ? "auto" : "smooth",
+        });
+      });
     } catch (err) {
       console.error(err);
-      // Surface the backend explanation (for example "database unavailable")
-      // instead of a generic failure so graph outages are diagnosable.
-      alert(
-        err instanceof Error ? err.message : "Failed to fetch disease data"
+      setSearchError(
+        err instanceof Error
+          ? err.message
+          : "Failed to fetch disease data"
       );
+    } finally {
+      searchLock.current = false;
+      setSearchLoading(false);
     }
   };
 
@@ -1106,124 +1113,68 @@ function BioLensPage() {
       <BioHero />
 
       <HowItWorks />
-      {/* ===================== FEATURE TOOLBAR ===================== */}
-      <div className="relative z-20 flex flex-wrap justify-end gap-2 px-6 py-3">
-        <FeatureBtn label="🧬 TWIN" title="Patient Digital Twin" onClick={() => setShowPatientTwin(true)} color="#00FF88" />
-        <FeatureBtn label="💊 IX" title="Drug Interactions" onClick={() => setShowDrugInteraction(true)} color="#00D4FF" />
-        <FeatureBtn label="🧠 AI" title="Research Agent" onClick={() => setShowResearchAgent(true)} color="#FFB800" />
-      </div>
-
-
-      {/* SEARCH */}
-      <section id="disease-search" className="relative z-10 px-6 py-20 reveal">
-        <div className="max-w-3xl mx-auto text-center">
-          <div className="font-mono text-[11px] tracking-[0.3em] text-[color:var(--bio-cyan)] mb-3">// BIOTECH TERMINAL · QUERY</div>
-          <h2 className="font-mono text-3xl sm:text-5xl text-glow-green mb-8">SELECT A DISEASE</h2>
-
-          <div className="relative glass rounded-md p-2 flex items-center gap-2 hover:glow-cyan transition-shadow">
-            <span className="font-mono text-[color:var(--bio-green)] pl-3">$</span>
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && submit()}
-              placeholder="Enter disease name... e.g. Alzheimer's Disease"
-              className="flex-1 bg-transparent outline-none font-mono text-sm sm:text-base text-[color:var(--foreground)] placeholder:text-white/30 py-3"
-            />
-            <button onClick={() => submit()} className="btn-pulse font-mono text-xs sm:text-sm px-5 py-3 rounded uppercase tracking-widest">
-              Predict ▶
-            </button>
-          </div>
-
-          <div className="flex flex-wrap justify-center gap-2 mt-6">
-            {DISEASES.map((d) => (
-              <button
-                key={d}
-                onClick={() => submit(d)}
-                className="text-[11px] font-mono px-3 py-1.5 rounded border border-[color:var(--bio-cyan)]/40 text-[color:var(--bio-cyan)] hover:bg-[color:var(--bio-cyan)]/10 hover:glow-cyan transition-all"
-              >
-                {d}
-              </button>
-            ))}
-          </div>
-        </div>
-      </section>
-
-      {/* DNA SEQUENCE SEARCH */}
-      <section className="relative z-10 px-6 py-20 reveal">
-        <div className="max-w-4xl mx-auto">
+      <ResearchExplorer
+        query={query}
+        disease={disease}
+        diseases={DISEASES}
+        loading={searchLoading}
+        error={searchError}
+        stats={stats}
+        onQueryChange={setQuery}
+        onSearch={submit}
+        onPatientTwin={() => setShowPatientTwin(true)}
+        onDrugInteraction={() => setShowDrugInteraction(true)}
+        onResearchAgent={() => setShowResearchAgent(true)}
+        dnaSearch={
           <DNASearchPanel onSelectGene={setSelectedGene} />
-        </div>
-      </section>
-
-      {/* KG */}
-      <section id="graph-section" className="relative z-10 px-6 py-20 reveal">
-        <div className="max-w-6xl mx-auto">
-          <div className="flex items-end justify-between mb-6 flex-wrap gap-4">
-            <div>
-              <div className="font-mono text-[11px] tracking-[0.3em] text-[color:var(--bio-cyan)] mb-2">// KNOWLEDGE GRAPH</div>
-              <h2 className="font-mono text-3xl sm:text-5xl text-glow-green">
-                {disease ? disease.toUpperCase() : "AWAITING QUERY"}
-              </h2>
-              <div className="font-mono text-xs text-[color:var(--muted-foreground)] grid grid-cols-2 gap-x-6 gap-y-1">
-                <span>
-                  DISEASES{" "}
-                  <span className="text-[color:var(--bio-green)]">
-                    {stats?.diseases ?? "—"}
-                  </span>
-                </span>
-
-                <span>
-                  GENES{" "}
-                  <span className="text-[color:var(--bio-green)]">
-                    {stats?.genes ?? "—"}
-                  </span>
-                </span>
-
-                <span>
-                  DRUGS{" "}
-                  <span className="text-[color:var(--bio-cyan)]">
-                    {stats?.drugs ?? "—"}
-                  </span>
-                </span>
-
-                <span>
-                  RELATIONSHIPS{" "}
-                  <span className="text-[color:var(--bio-cyan)]">
-                    {stats?.relationships ?? "—"}
-                  </span>
-                </span>
+        }
+        graph={
+          disease ? (
+            <div className="bx-graph-live">
+              <KnowledgeGraph
+                disease={disease}
+                apiData={apiData}
+                onSelectDrug={setSelectedDrug}
+                selectedDrug={selectedDrug}
+                onSelectGene={setSelectedGene}
+              />
+            </div>
+          ) : null
+        }
+        results={
+          disease ? (
+            <section className="bx-results">
+              <div className="font-mono text-xs tracking-widest mb-3">
+                04 / KNOWLEDGE GRAPH RESULTS
               </div>
-            </div>
-          </div>
-          {disease ? (
-            <KnowledgeGraph disease={disease} apiData={apiData} onSelectDrug={setSelectedDrug} selectedDrug={selectedDrug} onSelectGene={setSelectedGene} />
-          ) : (
-            <div className="glass rounded-lg h-[400px] flex items-center justify-center font-mono text-sm text-[color:var(--muted-foreground)]">
-              Run a query above to materialize the subgraph.
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* RESULTS */}
-      {disease && (
-        <section className="relative z-10 px-6 py-20 reveal">
-          <div className="max-w-6xl mx-auto">
-            <div className="font-mono text-[11px] tracking-[0.3em] text-[color:var(--bio-cyan)] mb-2">// RANKED CANDIDATES · CONFORMAL</div>
-            <h2 className="font-mono text-3xl sm:text-5xl text-glow-green mb-8">REPURPOSING HITS</h2>
-            <div className="flex gap-5 overflow-x-auto pb-6 -mx-6 px-6 snap-x">
-              {drugs.map((d) => (
-                <div key={d.name} className="snap-start">
-                  <DrugCard drug={d} onSelect={() => setSelectedDrug(d.name)} />
+              <h2 className="text-3xl sm:text-4xl font-semibold mb-6">
+                Drug candidates
+              </h2>
+              <p className="text-sm opacity-80 mb-6">
+                Retrieved knowledge graph associations.
+                Scores in the legacy cards are unvalidated
+                placeholders, not clinical probabilities.
+              </p>
+              {drugs.length ? (
+                <div className="flex gap-5 overflow-x-auto pb-6 snap-x">
+                  {drugs.map((d) => (
+                    <div key={d.name} className="snap-start">
+                      <DrugCard
+                        drug={d}
+                        onSelect={() => setSelectedDrug(d.name)}
+                      />
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-            <p className="font-mono text-xs text-[color:var(--muted-foreground)] mt-4">
-              ↳ Click any card to open the explainability panel.
-            </p>
-          </div>
-        </section>
-      )}
+              ) : (
+                <p className="text-sm opacity-70">
+                  No drug candidates were returned.
+                </p>
+              )}
+            </section>
+          ) : null
+        }
+      />
 
       {/* PIPELINE */}
       <section className="relative z-10 px-6 py-24 reveal">
