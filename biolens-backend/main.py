@@ -470,8 +470,8 @@ def test_neo4j():
 def get_disease(name: str):
     query = """
     MATCH (d:Disease {name:$name})
-    OPTIONAL MATCH (d)-[:ASSOCIATED_WITH]->(g:Gene)
-    OPTIONAL MATCH (g)-[:TARGETED_BY]->(dr:Drug)
+    OPTIONAL MATCH (d)-[:VERIFIED_ASSOCIATED_WITH]->(g:Gene)
+    OPTIONAL MATCH (g)-[:VERIFIED_TARGETED_BY]->(dr:Drug)
     RETURN d,g,dr
     """
     genes = set()
@@ -521,8 +521,8 @@ def get_disease(name: str):
 def get_drug(drug_name: str):
     query = """
     MATCH (dr:Drug {name:$drug_name})
-    OPTIONAL MATCH (g:Gene)-[:TARGETED_BY]->(dr)
-    OPTIONAL MATCH (d:Disease)-[:ASSOCIATED_WITH]->(g)
+    OPTIONAL MATCH (g:Gene)-[:VERIFIED_TARGETED_BY]->(dr)
+    OPTIONAL MATCH (d:Disease)-[:VERIFIED_ASSOCIATED_WITH]->(g)
     RETURN
     dr.name as drug,
     dr.mechanism as mechanism,
@@ -675,8 +675,8 @@ def sequence_search(q: str = ""):
         for gene_name, sim_score in top_matches:
             gene_query = """
             MATCH (g:Gene {name:$gene_name})
-            OPTIONAL MATCH (g)<-[:ASSOCIATED_WITH]-(d:Disease)
-            OPTIONAL MATCH (g)-[:TARGETED_BY]->(dr:Drug)
+            OPTIONAL MATCH (g)<-[:VERIFIED_ASSOCIATED_WITH]-(d:Disease)
+            OPTIONAL MATCH (g)-[:VERIFIED_TARGETED_BY]->(dr:Drug)
             OPTIONAL MATCH (g)-[:EXPRESSED_AS]->(t:Transcript)
             OPTIONAL MATCH (g)-[:TRANSLATES_TO]->(p:Protein)
             OPTIONAL MATCH (g)-[:MUTATION_OF]-(m:Mutation)
@@ -716,28 +716,51 @@ def debug():
 
 @app.get("/repurpose/{disease_name}")
 def repurpose_drug(disease_name: str):
-    query = """
-    MATCH (d:Disease {name:$disease_name})
-          -[:ASSOCIATED_WITH]->
-          (g:Gene)
-    MATCH (g)-[:TARGETED_BY]->(dr:Drug)
-    RETURN
-    dr.name AS drug,
-    collect(DISTINCT g.name) AS genes,
-    count(DISTINCT g) AS score
-    ORDER BY score DESC
-    LIMIT 10
-    """
-    with driver.session(database=NEO4J_DATABASE) as session:
-        result = session.run(query, disease_name=disease_name)
-        candidates = []
-        for record in result:
-            candidates.append({
-                "drug": record["drug"],
-                "genes": record["genes"],
-                "score": record["score"]
-            })
-    return {"disease": disease_name, "candidates": candidates}
+    rows = run_query("""
+        MATCH (d:Disease)-[a:VERIFIED_ASSOCIATED_WITH]->(g:Gene)
+              -[m:VERIFIED_TARGETED_BY]->(dr:Drug)
+        WHERE toLower(d.name) = toLower($name)
+          AND a.source = 'Open Targets'
+          AND m.source = 'ChEMBL'
+        RETURN dr.name AS drug,
+               collect(DISTINCT g.name) AS genes,
+               collect(DISTINCT m.mechanism) AS mechanisms,
+               collect(DISTINCT {
+                   gene: g.name,
+                   association_score: a.association_score,
+                   ensembl_id: a.ensembl_id,
+                   uniprot_accession: m.uniprot_accession,
+                   chembl_id: m.molecule_chembl_id,
+                   action_type: m.action_type,
+                   mechanism_id: m.mechanism_id,
+                   references_json: m.references_json
+               }) AS evidence
+        ORDER BY size(genes) DESC, drug
+        LIMIT 20
+    """, {"name": disease_name})
+
+    candidates = [{
+        "drug": r["drug"],
+        "genes": r["genes"],
+        "mechanism": "; ".join(r["mechanisms"]),
+        "phase": "Not assessed",
+        "evidence_level": "Source-backed",
+        "drug_metadata_confidence": None,
+        "target_evidence": r["evidence"],
+        "graph_link_count": len(r["genes"]),
+        "graph_evidence_count": len(r["evidence"]),
+        "score_type": "source_backed_graph_path_count",
+        "clinical_validation": "Not established"
+    } for r in rows]
+
+    return {
+        "disease": disease_name,
+        "candidates": candidates,
+        "evidence_status": "limited_coverage",
+        "scoring_disclaimer":
+            "Research associations only. Not clinical efficacy, "
+            "treatment recommendations or calibrated confidence."
+    }
 
 # ============================================================
 # FEATURE 5: DRUG INTERACTION ENGINE
@@ -785,73 +808,52 @@ DRUG_INTERACTION_DB = {
 
 @app.post("/drug_interactions")
 def analyze_drug_interactions(request: DrugInteractionRequest):
-    """
-    Drug Interaction Engine — checks all pairwise interactions among a list of drugs.
-    Uses curated knowledge base + Neo4j graph path analysis.
-    """
-    drugs = [d.strip() for d in request.drugs if d.strip()]
-    if len(drugs) < 2:
-        return {"error": "Provide at least 2 drugs", "drugs": drugs}
+    from itertools import combinations
+
+    drugs = list(dict.fromkeys(
+        d.strip() for d in request.drugs if d.strip()
+    ))
 
     interactions = []
-    safe_combinations = []
-    warnings = []
 
-    for i in range(len(drugs)):
-        for j in range(i + 1, len(drugs)):
-            d1, d2 = drugs[i], drugs[j]
+    for d1, d2 in combinations(drugs, 2):
+        rows = run_query("""
+            MATCH (a:Drug)<-[:VERIFIED_TARGETED_BY]-(g:Gene)
+                  -[:VERIFIED_TARGETED_BY]->(b:Drug)
+            WHERE toLower(a.name) = toLower($a)
+              AND toLower(b.name) = toLower($b)
+            RETURN collect(DISTINCT g.name) AS genes
+        """, {"a": d1, "b": d2})
 
-            # Check hardcoded DB
-            pair = (d1, d2)
-            reverse_pair = (d2, d1)
-            known = DRUG_INTERACTION_DB.get(pair) or DRUG_INTERACTION_DB.get(reverse_pair)
+        shared = rows[0]["genes"] if rows else []
 
-            # Also check Neo4j for shared targets
-            neo4j_info = _check_neo4j_drug_pair(d1, d2)
-
-            if known:
-                entry = {
-                    "drug_1": d1,
-                    "drug_2": d2,
-                    "severity": known["severity"],
-                    "mechanism": known["mechanism"],
-                    "recommendation": known["recommendation"],
-                    "evidence": known["evidence"],
-                    "shared_targets": neo4j_info.get("shared_genes", []),
-                    "shared_diseases": neo4j_info.get("shared_diseases", []),
-                }
-                interactions.append(entry)
-                if known["severity"] == "high":
-                    warnings.append(entry)
-                else:
-                    safe_combinations.append({"drug_1": d1, "drug_2": d2, "severity": known["severity"]})
-            else:
-                # Graph-based inference
-                entry = {
-                    "drug_1": d1,
-                    "drug_2": d2,
-                    "severity": "unknown",
-                    "mechanism": _infer_mechanism_from_graph(d1, d2),
-                    "recommendation": "Insufficient data. Consult clinical pharmacist.",
-                    "evidence": "No known interaction in curated database.",
-                    "shared_targets": neo4j_info.get("shared_genes", []),
-                    "shared_diseases": neo4j_info.get("shared_diseases", []),
-                }
-                interactions.append(entry)
+        interactions.append({
+            "drug_1": d1,
+            "drug_2": d2,
+            "severity": "unknown",
+            "mechanism": "Shared-target analysis only",
+            "recommendation":
+                "Clinical interaction status not assessed. "
+                "Consult a pharmacist.",
+            "evidence": "Limited ChEMBL target coverage",
+            "shared_targets": shared,
+            "shared_diseases": []
+        })
 
     return {
         "drugs": drugs,
         "interactions": interactions,
-        "warnings": warnings,
-        "safe_combinations": safe_combinations,
+        "warnings": interactions,
+        "safe_combinations": [],
         "total_interactions": len(interactions),
+        "clinical_assessment_available": False
     }
 
 def _check_neo4j_drug_pair(d1: str, d2: str):
     """Find shared genes and diseases between two drugs via Neo4j."""
     query = """
-    MATCH (dr1:Drug {name: $d1})-[:TARGETED_BY]-(g:Gene)-[:TARGETED_BY]-(dr2:Drug {name: $d2})
-    OPTIONAL MATCH (g)-[:ASSOCIATED_WITH]-(dis:Disease)
+    MATCH (dr1:Drug {name: $d1})-[:VERIFIED_TARGETED_BY]-(g:Gene)-[:VERIFIED_TARGETED_BY]-(dr2:Drug {name: $d2})
+    OPTIONAL MATCH (g)-[:VERIFIED_ASSOCIATED_WITH]-(dis:Disease)
     RETURN collect(DISTINCT g.name) as shared_genes, collect(DISTINCT dis.name) as shared_diseases
     """
     try:
@@ -870,7 +872,7 @@ def _check_neo4j_drug_pair(d1: str, d2: str):
 def _infer_mechanism_from_graph(d1: str, d2: str):
     """Infer potential mechanism from graph connectivity."""
     query = """
-    MATCH (dr1:Drug {name: $d1})-[:TARGETED_BY]-(g:Gene)-[:TARGETED_BY]-(dr2:Drug {name: $d2})
+    MATCH (dr1:Drug {name: $d1})-[:VERIFIED_TARGETED_BY]-(g:Gene)-[:VERIFIED_TARGETED_BY]-(dr2:Drug {name: $d2})
     RETURN g.name as gene LIMIT 3
     """
     try:
@@ -889,36 +891,27 @@ def _infer_mechanism_from_graph(d1: str, d2: str):
 
 @app.post("/patient/twin")
 def patient_digital_twin(profile: PatientProfile):
-    """
-    Patient Digital Twin — generates comprehensive risk profile and treatment
-    recommendations based on patient characteristics and knowledge graph traversal.
-    """
-    age = profile.age
-    sex = profile.sex
-    conditions = profile.conditions
-    family_history = profile.family_history
-    patient_genes = profile.genes
-    medications = profile.current_medications
-
-    # Risk factor computation
-    risk_factors = _compute_risk_factors(age, sex, conditions, family_history, patient_genes)
-    disease_probabilities = _compute_disease_probabilities(conditions, family_history, patient_genes)
-    drug_interactions = _check_patient_drug_interactions(medications, conditions)
-    repurposing_candidates = _find_repurposing_for_patient(conditions, patient_genes)
-    biological_chain = _build_biological_explanation(conditions, patient_genes)
-
     return {
         "profile": profile.model_dump(),
         "risk_profile": {
-            "overall_risk": risk_factors["overall"],
-            "factors": risk_factors["factors"],
-            "explanation": risk_factors["explanation"],
+            "overall_risk": {
+                "score": None,
+                "level": "unavailable"
+            },
+            "factors": [],
+            "explanation":
+                "No clinically validated patient risk model is available."
         },
-        "disease_probabilities": disease_probabilities,
-        "drug_interactions": drug_interactions,
-        "treatment_recommendations": repurposing_candidates,
-        "biological_explanation_chain": biological_chain,
-        "digital_twin_id": f"DT-{hash(str(profile.model_dump())) % 1000000:06d}",
+        "disease_probabilities": [],
+        "drug_interactions": analyze_drug_interactions(
+            DrugInteractionRequest(
+                drugs=profile.current_medications
+            )
+        ),
+        "treatment_recommendations": [],
+        "biological_explanation_chain": [],
+        "digital_twin_id": "RESEARCH-ONLY",
+        "status": "research_preview"
     }
 
 def _compute_risk_factors(age: int, sex: str, conditions: List[str], family: List[str], genes: List[str]):
@@ -965,7 +958,7 @@ def _lookup_gene_risk(gene: str):
     query = """
     MATCH (g:Gene {name: $gene})
     OPTIONAL MATCH (g)-[:MUTATION_OF]-(m:Mutation)
-    OPTIONAL MATCH (g)<-[:ASSOCIATED_WITH]-(d:Disease)
+    OPTIONAL MATCH (g)<-[:VERIFIED_ASSOCIATED_WITH]-(d:Disease)
     RETURN g.name as gene, collect(DISTINCT d.name) as diseases, collect(DISTINCT m.name) as mutations
     """
     try:
@@ -1003,7 +996,7 @@ def _compute_disease_probabilities(conditions: List[str], family: List[str], gen
     # Query Neo4j for diseases linked to patient's genes
     if genes:
         query = """
-        MATCH (g:Gene)-[:ASSOCIATED_WITH]-(d:Disease)
+        MATCH (g:Gene)-[:VERIFIED_ASSOCIATED_WITH]-(d:Disease)
         WHERE g.name IN $genes
         RETURN d.name as disease, count(g) as gene_hits
         ORDER BY gene_hits DESC
@@ -1031,8 +1024,8 @@ def _compute_disease_probabilities(conditions: List[str], family: List[str], gen
     # Add condition-progression risks
     for cond in conditions:
         query = """
-        MATCH (d1:Disease {name: $cond})-[:ASSOCIATED_WITH]->(g:Gene)
-        MATCH (g)-[:ASSOCIATED_WITH]-(d2:Disease)
+        MATCH (d1:Disease {name: $cond})-[:VERIFIED_ASSOCIATED_WITH]->(g:Gene)
+        MATCH (g)-[:VERIFIED_ASSOCIATED_WITH]-(d2:Disease)
         WHERE d2.name <> $cond
         RETURN d2.name as disease, count(g) as shared
         ORDER BY shared DESC
@@ -1107,8 +1100,8 @@ def _find_repurposing_for_patient(conditions: List[str], genes: List[str]):
 
     for cond in conditions:
         query = """
-        MATCH (d:Disease {name: $cond})-[:ASSOCIATED_WITH]->(g:Gene)
-        MATCH (g)-[:TARGETED_BY]->(dr:Drug)
+        MATCH (d:Disease {name: $cond})-[:VERIFIED_ASSOCIATED_WITH]->(g:Gene)
+        MATCH (g)-[:VERIFIED_TARGETED_BY]->(dr:Drug)
         RETURN dr.name as drug, collect(DISTINCT g.name) as genes, count(DISTINCT g) as score
         ORDER BY score DESC
         LIMIT 5
@@ -1140,10 +1133,10 @@ def _build_biological_explanation(conditions: List[str], genes: List[str]):
     chain = []
     for cond in conditions[:3]:
         query = """
-        MATCH (d:Disease {name: $cond})-[:ASSOCIATED_WITH]->(g:Gene)
+        MATCH (d:Disease {name: $cond})-[:VERIFIED_ASSOCIATED_WITH]->(g:Gene)
         OPTIONAL MATCH (g)-[:EXPRESSED_AS]->(t:Transcript)
         OPTIONAL MATCH (g)-[:TRANSLATES_TO]->(p:Protein)
-        OPTIONAL MATCH (g)-[:TARGETED_BY]->(dr:Drug)
+        OPTIONAL MATCH (g)-[:VERIFIED_TARGETED_BY]->(dr:Drug)
         RETURN d.name as disease, g.name as gene,
                collect(DISTINCT t.name) as transcripts,
                collect(DISTINCT p.name) as proteins,
@@ -1316,13 +1309,18 @@ def _step2_search_neo4j(entities: Dict[str, Any]) -> Dict[str, Any]:
             # For each disease, find associated genes and drugs
             for disease in entities.get("diseases", [])[:3]:
                 result = session.run("""
-                    MATCH (d:Disease {name: $disease})-[:ASSOCIATED_WITH]->(g:Gene)
-                    OPTIONAL MATCH (g)-[:TARGETED_BY]->(dr:Drug)
+                    MATCH (d:Disease {name: $disease})-[:VERIFIED_ASSOCIATED_WITH]->(g:Gene)
+                    OPTIONAL MATCH (g)-[target_rel:VERIFIED_TARGETED_BY]->(dr:Drug)
                     OPTIONAL MATCH (g)-[:EXPRESSED_AS]->(t:Transcript)
                     OPTIONAL MATCH (g)-[:TRANSLATES_TO]->(p:Protein)
                     OPTIONAL MATCH (g)-[:MUTATION_OF]-(m:Mutation)
                     RETURN d.name AS disease, g.name AS gene,
                            collect(DISTINCT dr.name) AS drugs,
+                           collect(DISTINCT CASE WHEN dr IS NOT NULL THEN {
+                               drug: dr.name,
+                               confidence: target_rel.confidence_score,
+                               evidence_count: target_rel.evidence_count
+                           } END) AS drug_evidence,
                            collect(DISTINCT t.name) AS transcripts,
                            collect(DISTINCT p.name) AS proteins,
                            collect(DISTINCT m.name) AS mutations
@@ -1339,6 +1337,7 @@ def _step2_search_neo4j(entities: Dict[str, Any]) -> Dict[str, Any]:
                         "disease": record["disease"],
                         "gene": gene,
                         "drugs": [d for d in drugs if d],
+                        "drug_evidence": record["drug_evidence"] or [],
                         "transcripts": [t for t in (record["transcripts"] or []) if t],
                         "proteins": [p for p in (record["proteins"] or []) if p],
                         "mutations": [m for m in (record["mutations"] or []) if m],
@@ -1361,13 +1360,18 @@ def _step2_search_neo4j(entities: Dict[str, Any]) -> Dict[str, Any]:
             for drug_name in list(all_drugs)[:10]:
                 result = session.run("""
                     MATCH (dr:Drug {name: $drug})
-                    OPTIONAL MATCH (g:Gene)-[:TARGETED_BY]->(dr)
-                    OPTIONAL MATCH (d:Disease)-[:ASSOCIATED_WITH]->(g)
+                    OPTIONAL MATCH (g:Gene)-[target_rel:VERIFIED_TARGETED_BY]->(dr:Drug)
+                    OPTIONAL MATCH (d:Disease)-[:VERIFIED_ASSOCIATED_WITH]->(g)
                     RETURN dr.name AS drug, dr.mechanism AS mechanism,
                            dr.confidence_score AS confidence, dr.phase AS phase,
                            dr.evidence_level AS evidence_level,
                            collect(DISTINCT g.name) AS genes,
-                           collect(DISTINCT d.name) AS diseases
+                           collect(DISTINCT d.name) AS diseases,
+                           collect(DISTINCT CASE WHEN g IS NOT NULL THEN {
+                               gene: g.name,
+                               confidence: target_rel.confidence_score,
+                               evidence_count: target_rel.evidence_count
+                           } END) AS target_evidence
                 """, drug=drug_name)
                 for record in result:
                     existing = next((p for p in graph_paths if p.get("drug_detail", {}).get("drug") == record["drug"]), None)
@@ -1379,6 +1383,7 @@ def _step2_search_neo4j(entities: Dict[str, Any]) -> Dict[str, Any]:
                         "evidence_level": record["evidence_level"],
                         "genes": [g for g in (record["genes"] or []) if g],
                         "diseases": [d for d in (record["diseases"] or []) if d],
+                        "target_evidence": record["target_evidence"] or [],
                     }
                     if not existing:
                         graph_paths.append({"drug_detail": drug_detail})
@@ -1472,86 +1477,110 @@ def _step3_search_external(entities: Dict[str, Any]) -> Dict[str, Any]:
         "year": "2026",
     })
 
-    return {"papers": papers[:15], "citations": citations[:20]}
-
-
-# ---- STEP 4: Graph Intelligence (Ranking & Confidence) ----
-def _step4_graph_intelligence(neo4j_data: Dict[str, Any], entities: Dict[str, Any]) -> Dict[str, Any]:
-    """Rank candidate drugs with confidence scores. GNN-ready architecture."""
-    candidate_drugs = []
-    gene_set = set(neo4j_data.get("genes", []))
-    all_pathways = set(neo4j_data.get("pathways", []))
-
-    # Collect drug info from graph paths
-    drug_scores = {}
-    for path in neo4j_data.get("graph_paths", []):
-        if "drug_detail" in path:
-            dd = path["drug_detail"]
-            drug_name = dd.get("drug")
-            if drug_name:
-                genes_count = len(dd.get("genes", []))
-                conf = dd.get("confidence", 0.5) or 0.5
-                score = min(0.99, 0.4 + genes_count * 0.08 + conf * 0.3)
-                drug_scores[drug_name] = {
-                    "drug": drug_name,
-                    "score": round(score, 3),
-                    "genes": dd.get("genes", []),
-                    "diseases": dd.get("diseases", []),
-                    "mechanism": dd.get("mechanism", "Unknown"),
-                    "phase": dd.get("phase", "Unknown"),
-                    "evidence_level": dd.get("evidence_level", "Unknown"),
-                    "confidence": conf,
-                }
-
-    # Fallback: look at repurposing candidates
-    if not drug_scores:
-        for disease in entities.get("diseases", [])[:2]:
-            try:
-                with driver.session(database=NEO4J_DATABASE) as session:
-                    result = session.run("""
-                        MATCH (d:Disease {name: $disease})-[:ASSOCIATED_WITH]->(g:Gene)
-                        MATCH (g)-[:TARGETED_BY]->(dr:Drug)
-                        RETURN dr.name AS drug, collect(DISTINCT g.name) AS genes,
-                               count(DISTINCT g) AS score
-                        ORDER BY score DESC LIMIT 10
-                    """, disease=disease)
-                    for record in result:
-                        drug_name = record["drug"]
-                        if drug_name not in drug_scores:
-                            drug_scores[drug_name] = {
-                                "drug": drug_name,
-                                "score": round(min(0.95, record["score"] * 0.15 + 0.3), 3),
-                                "genes": record["genes"] or [],
-                                "diseases": [disease],
-                                "mechanism": "Graph-derived association",
-                                "phase": "Investigational",
-                                "evidence_level": "Computational",
-                                "confidence": 0.5,
-                            }
-            except NEO4J_ERRORS as exc:
-                logger.warning(
-                    "Neo4j fallback ranking failed: %s: %s",
-                    type(exc).__name__,
-                    exc,
-                )
-
-    candidate_drugs = sorted(drug_scores.values(), key=lambda x: x["score"], reverse=True)[:10]
-
-    confidence_scores = []
-    for i, drug in enumerate(candidate_drugs):
-        confidence_scores.append({
-            "drug": drug["drug"],
-            "rank": i + 1,
-            "score": drug["score"],
-            "confidence_interval": [round(max(0.0, drug["score"] - 0.12), 3), round(min(1.0, drug["score"] + 0.12), 3)],
-            "rationale": f"Linked via {len(drug.get('genes', []))} gene(s): {', '.join(drug.get('genes', [])[:5])}" if drug.get("genes") else "Graph-traversal derived",
-        })
+    for paper in papers:
+        paper["record_type"] = "database_reference"
+        paper["retrieved_record"] = False
 
     return {
-        "candidate_drugs": candidate_drugs,
-        "confidence_scores": confidence_scores,
-        "gnn_ready": True,
-        "gnn_architecture": "R-GCN (3-layer, 256 hidden dim) — infrastructure ready for training",
+        "papers": papers[:15],
+        "citations": citations[:20],
+        "actual_paper_count": 0,
+        "database_reference_count": min(len(papers), 15),
+    }
+
+
+# ---- STEP 4: Graph Intelligence (Disease-specific Evidence Ranking) ----
+def _step4_graph_intelligence(
+    neo4j_data: Dict[str, Any],
+    entities: Dict[str, Any]
+) -> Dict[str, Any]:
+    """
+    Rank drugs using disease-specific gene-drug graph connections.
+
+    These are knowledge-graph associations, NOT clinical efficacy
+    probabilities or validated therapeutic recommendations.
+    """
+
+    evidence_by_drug = {}
+
+    for path in neo4j_data.get("graph_paths", []):
+        disease = path.get("disease")
+        gene = path.get("gene")
+
+        if not disease or not gene:
+            continue
+
+        for drug_name in path.get("drugs") or []:
+            if not drug_name:
+                continue
+
+            item = evidence_by_drug.setdefault(drug_name, {
+                "drug": drug_name,
+                "genes": set(),
+                "diseases": set(),
+                "evidence_count": 0,
+            })
+
+            item["genes"].add(gene)
+            item["diseases"].add(disease)
+
+            for evidence in path.get("drug_evidence") or []:
+                if evidence and evidence.get("drug") == drug_name:
+                    count = evidence.get("evidence_count")
+                    if isinstance(count, (int, float)) and count > 0:
+                        item["evidence_count"] += count
+
+    # Retrieve drug metadata without using unrelated gene connections
+    metadata = {}
+
+    for path in neo4j_data.get("graph_paths", []):
+        detail = path.get("drug_detail")
+        if detail and detail.get("drug"):
+            metadata[detail["drug"]] = detail
+
+    candidates = []
+
+    for drug_name, item in evidence_by_drug.items():
+        detail = metadata.get(drug_name, {})
+
+        genes = sorted(item["genes"])
+
+        candidates.append({
+            "drug": drug_name,
+            "genes": genes,
+            "diseases": sorted(item["diseases"]),
+            "graph_link_count": len(genes),
+            "graph_evidence_count": item["evidence_count"],
+            "score_type": "disease_specific_graph_association_count",
+            "mechanism": detail.get("mechanism") or "Unknown",
+            "phase": detail.get("phase") or "Unknown",
+            "evidence_level": detail.get("evidence_level") or "Unknown",
+            "clinical_confidence": None,
+            "clinical_validation": "Not established by graph connectivity",
+        })
+
+    candidates.sort(
+        key=lambda item: (
+            item["graph_link_count"],
+            item["graph_evidence_count"]
+        ),
+        reverse=True
+    )
+
+    candidates = candidates[:10]
+
+    return {
+        "candidate_drugs": candidates,
+        "confidence_scores": [],
+        "gnn_ready": False,
+        "gnn_architecture": (
+            "R-GCN proposed; training and validation not implemented."
+        ),
+        "scoring_disclaimer": (
+            "Ranking reflects disease-specific graph associations only. "
+            "It does not establish therapeutic efficacy, clinical suitability, "
+            "or probability of treatment success."
+        ),
     }
 
 
@@ -1579,7 +1608,7 @@ def _step5_reasoning_engine(entities: Dict[str, Any], neo4j_data: Dict[str, Any]
                             f"{gene}: Gene associated with {disease} in Neo4j knowledge graph",
                             f"{dr}: Drug targeting {gene} — potential repurposing candidate for {disease}",
                         ],
-                        "graph_evidence": f"Neo4j path: ({disease})-[:ASSOCIATED_WITH]->({gene})-[:TARGETED_BY]->({dr})",
+                        "graph_evidence": f"Neo4j path: ({disease})-[:VERIFIED_ASSOCIATED_WITH]->({gene})-[:VERIFIED_TARGETED_BY]->({dr})",
                     })
             else:
                 chains.append({
@@ -1632,27 +1661,45 @@ def _step5_reasoning_engine(entities: Dict[str, Any], neo4j_data: Dict[str, Any]
 
 
 # ---- STEP 6: Literature Summarizer ----
-def _step6_summarize_literature(entities: Dict[str, Any], external_data: Dict[str, Any]) -> Dict[str, Any]:
-    """Summarize key literature findings with source citations."""
-    disease_name = entities.get("diseases", [None])[0] or "the target condition"
-    genes_list = entities.get("genes", [])[:5]
-    if not genes_list:
-        genes_list = ["APOE", "APP", "PSEN1"]
+def _step6_summarize_literature(
+    entities: Dict[str, Any],
+    external_data: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Report retrieved evidence separately from database search references."""
 
-    gene_str = ", ".join(genes_list[:3]) if genes_list else "No specific genes identified"
+    papers = external_data.get("papers", [])
+    citations = external_data.get("citations", [])
+    retrieved = [
+        paper for paper in papers
+        if paper.get("retrieved_record") is True
+    ]
+    references = [
+        paper for paper in papers
+        if paper.get("record_type") == "database_reference"
+    ]
+
+    if retrieved:
+        summary = (
+            f"{len(retrieved)} retrieved literature records are available. "
+            "Review individual records and their source metadata."
+        )
+    else:
+        summary = (
+            "No individual literature records have been retrieved. "
+            "The links below are database search references, not verified papers."
+        )
+
     return {
-        "summary": f"Literature analysis for {disease_name} reveals {len(external_data.get('papers', []))} relevant resources across PubMed, OpenTargets, UniProt, Reactome, NCBI, and AlphaFold DB.",
-        "key_findings": [
-            f"Multiple clinical trials and studies are investigating therapeutic approaches for {disease_name}.",
-            f"Genes {gene_str} are key biological targets with known drug associations.",
-            f"OpenTargets provides target-disease association evidence linking genetic data to therapeutic hypotheses.",
-            f"UniProt and AlphaFold provide structural and functional protein data for involved gene products.",
-            f"Reactome pathway data contextualizes the molecular mechanisms underlying {disease_name} pathology.",
-        ],
-        "clinical_trials_note": f"Search ClinicalTrials.gov for current trials targeting {disease_name}.",
-        "side_effects_note": "Side effect profiles available via drug-specific PubMed and DrugBank searches.",
-        "source_count": len(external_data.get("papers", [])),
-        "citation_count": len(external_data.get("citations", [])),
+        "summary": summary,
+        "key_findings": [],
+        "source_count": len(retrieved),
+        "citation_count": len(citations),
+        "actual_paper_count": len(retrieved),
+        "database_reference_count": len(references),
+        "evidence_status": (
+            "retrieved_records_available"
+            if retrieved else "search_references_only"
+        ),
     }
 
 
@@ -1676,8 +1723,12 @@ def _step7_generate_report(
     summary += f"{len(drugs_list)} candidate drugs, and {len(pathways_list)} biological pathways. "
     if drugs_list:
         top_drug = drugs_list[0]
-        top_score = intelligence["candidate_drugs"][0]["score"]
-        summary += f"Top candidate: {top_drug} (confidence: {round(top_score*100)}%). "
+        top_links = intelligence["candidate_drugs"][0]["graph_link_count"]
+        summary += (
+            f"Top graph-associated candidate: {top_drug} "
+            f"({top_links} disease-associated gene connection(s)). "
+            "This is not a clinical efficacy prediction. "
+        )
     summary += f"Analysis grounded in {len(neo4j_data.get('graph_paths', []))} Neo4j graph paths and {len(external_data.get('papers', []))} external sources."
 
     # Research gaps
@@ -1729,24 +1780,84 @@ def _step7_generate_report(
 # ---- MAIN ENDPOINT ----
 @app.post("/research_agent")
 def research_agent(query: ResearchQuery):
-    """
-    Autonomous Biomedical Research Agent — 7-step pipeline.
-    Extracts entities, searches Neo4j + external sources, ranks candidates,
-    builds reasoning chains, summarizes literature, and generates a full report.
-    Never hallucinates — every claim cites a graph path or external source.
-    """
-    question = query.question
-    entities = _step1_extract_entities(question)
-    entities["query"] = question
+    question = query.question.strip()
 
-    neo4j_data = _step2_search_neo4j(entities)
-    external_data = _step3_search_external(entities)
-    intelligence = _step4_graph_intelligence(neo4j_data, entities)
-    reasoning = _step5_reasoning_engine(entities, neo4j_data, intelligence)
-    literature = _step6_summarize_literature(entities, external_data)
-    report = _step7_generate_report(entities, neo4j_data, external_data, intelligence, reasoning, literature)
+    diseases = run_query("""
+        MATCH (d:Disease)
+        WHERE d.name IS NOT NULL
+        RETURN DISTINCT d.name AS name
+    """)
 
-    return report
+    matched = [
+        r["name"] for r in diseases
+        if re.search(
+            r"(?<!\\w)" + re.escape(r["name"]) + r"(?!\\w)",
+            question, re.I
+        )
+    ]
+
+    if re.search(r"alzheimer", question, re.I):
+        matched.append("Alzheimer disease")
+
+    matched = list(dict.fromkeys(matched))
+
+    candidates = []
+    genes = set()
+
+    for disease in matched:
+        result = repurpose_drug(disease)
+
+        for candidate in result["candidates"]:
+            candidates.append({
+                **candidate,
+                "disease": disease,
+                "score": None,
+                "confidence": None,
+                "confidence_interval": None
+            })
+            genes.update(candidate["genes"])
+
+    summary = (
+        f"Retrieved {len(candidates)} source-backed "
+        "drug-disease research associations. "
+        "These are graph hypotheses, not evidence of therapeutic efficacy."
+    )
+
+    if not candidates:
+        summary = (
+            "No connected source-backed drug-disease paths "
+            "were retrieved. Evidence coverage is limited; "
+            "this does not establish absence of biological associations."
+        )
+
+    return {
+        "query": question,
+        "intent": "source_backed_research",
+        "summary": summary,
+        "candidate_drugs": candidates,
+        "genes": sorted(genes),
+        "pathways": [],
+        "graph_paths": [],
+        "papers": [],
+        "citations": [],
+        "confidence_scores": [],
+        "reasoning_chain": [],
+        "literature_summary":
+            "Live publication retrieval is not available.",
+        "research_gaps": [
+            "Limited disease and drug coverage",
+            "Cross-source identity validation pending",
+            "Clinical efficacy and safety not established"
+        ],
+        "future_directions": [
+            "Expand curated evidence coverage",
+            "Validate gene and protein identifiers"
+        ],
+        "gnn_status": False,
+        "methodology":
+            "Deterministic Open Targets and ChEMBL graph retrieval",
+        "generated_at": datetime.now(timezone.utc).isoformat()
+    }
 
 # ============================================================
 # FEATURE 7: DRUG SIMILARITY ENGINE
@@ -1754,82 +1865,52 @@ def research_agent(query: ResearchQuery):
 
 @app.get("/drug_similarity/{drug_name}")
 def drug_similarity(drug_name: str, limit: int = 10):
-    """
-    Drug Similarity Engine — finds drugs similar to the query drug based on:
-    1. Shared gene targets (Jaccard similarity)
-    2. Shared disease associations
-    3. Shared mechanisms
-    """
-    # Get query drug's genes and diseases
-    query = """
-    MATCH (dr:Drug {name: $drug_name})
-    OPTIONAL MATCH (dr)-[:TARGETED_BY]-(g:Gene)
-    OPTIONAL MATCH (g)-[:ASSOCIATED_WITH]-(d:Disease)
-    RETURN dr.name as drug, collect(DISTINCT g.name) as genes, collect(DISTINCT d.name) as diseases
-    """
-    try:
-        with driver.session(database=NEO4J_DATABASE) as session:
-            result = session.run(query, drug_name=drug_name)
-            record = result.single()
-            if not record:
-                return {"error": f"Drug '{drug_name}' not found in knowledge graph."}
+    rows = run_query("""
+        MATCH (g:Gene)-[:VERIFIED_TARGETED_BY]->(d:Drug)
+        RETURN d.name AS drug,
+               collect(DISTINCT g.name) AS genes
+    """)
 
-            query_genes = set(record.get("genes", []) or [])
-            query_diseases = set(record.get("diseases", []) or [])
-    except NEO4J_ERRORS as exc:
-        logger.error(
-            "Neo4j error while resolving drug %s: %s: %s", drug_name, type(exc).__name__, exc
-        )
-        raise
+    targets = {
+        r["drug"]: set(r["genes"]) for r in rows
+    }
 
-    if not query_genes:
-        return {"drug": drug_name, "similar_drugs": [], "message": "No gene associations found for this drug."}
+    query_targets = next(
+        (v for k, v in targets.items()
+         if k.casefold() == drug_name.casefold()),
+        set()
+    )
 
-    # Find other drugs and compute similarity
-    all_drugs_query = """
-    MATCH (dr2:Drug)
-    WHERE dr2.name <> $drug_name
-    OPTIONAL MATCH (dr2)-[:TARGETED_BY]-(g2:Gene)
-    OPTIONAL MATCH (g2)-[:ASSOCIATED_WITH]-(d2:Disease)
-    RETURN dr2.name as drug, collect(DISTINCT g2.name) as genes, collect(DISTINCT d2.name) as diseases
-    """
     similar = []
-    with driver.session(database=NEO4J_DATABASE) as session:
-        result = session.run(all_drugs_query, drug_name=drug_name)
-        for record in result:
-            other_genes = set(record.get("genes", []) or [])
-            other_diseases = set(record.get("diseases", []) or [])
 
-            # Jaccard similarity on genes
-            gene_intersection = query_genes & other_genes
-            gene_union = query_genes | other_genes
-            gene_similarity = len(gene_intersection) / len(gene_union) if gene_union else 0
+    for drug, genes in targets.items():
+        if drug.casefold() == drug_name.casefold():
+            continue
 
-            # Disease similarity
-            disease_intersection = query_diseases & other_diseases
-            disease_union = query_diseases | other_diseases
-            disease_similarity = len(disease_intersection) / len(disease_union) if disease_union else 0
+        shared = query_targets & genes
+        union = query_targets | genes
 
-            # Combined score (weighted toward gene similarity)
-            combined_score = gene_similarity * 0.7 + disease_similarity * 0.3
+        if shared and union:
+            similar.append({
+                "drug": drug,
+                "similarity_score": len(shared) / len(union),
+                "shared_genes": sorted(shared),
+                "shared_diseases": [],
+                "mechanism": "Documented target overlap"
+            })
 
-            if combined_score > 0:
-                similar.append({
-                    "drug": record["drug"],
-                    "similarity_score": round(combined_score, 4),
-                    "shared_genes": list(gene_intersection),
-                    "shared_diseases": list(disease_intersection),
-                    "gene_jaccard": round(gene_similarity, 4),
-                    "disease_jaccard": round(disease_similarity, 4),
-                })
+    similar.sort(
+        key=lambda x: x["similarity_score"],
+        reverse=True
+    )
 
-    similar.sort(key=lambda x: x["similarity_score"], reverse=True)
     return {
         "drug": drug_name,
-        "query_genes": list(query_genes),
-        "query_diseases": list(query_diseases),
-        "similar_drugs": similar[:limit],
-        "total_matches": len(similar),
+        "similar_drugs": similar[:max(1, min(limit, 100))],
+        "query_genes": sorted(query_targets),
+        "algorithm": "Jaccard similarity of documented targets",
+        "disclaimer":
+            "Target similarity does not establish clinical equivalence."
     }
 
 # ============================================================
@@ -1838,125 +1919,23 @@ def drug_similarity(drug_name: str, limit: int = 10):
 
 @app.get("/multiomics/transcript/{gene_name}")
 def get_transcriptomics(gene_name: str):
-    """Transcriptomics data for a gene — expression levels, transcripts, regulation."""
-    query = """
-    MATCH (g:Gene {name: $gene_name})
-    OPTIONAL MATCH (g)-[:EXPRESSED_AS]->(t:Transcript)
-    OPTIONAL MATCH (g)-[:REGULATED_BY]->(em:EpigeneticMarker)
-    RETURN g.name as gene,
-           collect(DISTINCT t.name) as transcripts,
-           collect(DISTINCT t.expression_level) as expression_levels,
-           collect(DISTINCT em.name) as epigenetic_markers
-    """
-    with driver.session(database=NEO4J_DATABASE) as session:
-        result = session.run(query, gene_name=gene_name)
-        record = result.single()
-
-    if not record:
-        # No gene node in the graph: label the payload so callers can tell it
-        # apart from real Neo4j data instead of treating synthetic values as
-        # knowledge-graph evidence.
-        return {
-            "gene": gene_name,
-            "transcripts": [f"{gene_name}-201", f"{gene_name}-202"],
-            "expression_levels": [0.85, 0.62],
-            "upregulated": True,
-            "downregulated": False,
-            "expression_score": 0.78,
-            "epigenetic_markers": [],
-            "source": "BioLens Multiomics Engine",
-            "degraded": True,
-            "data_origin": "synthetic_demo",
-            "warning": f"Gene '{gene_name}' was not found in Neo4j database '{NEO4J_DATABASE}'. The values above are synthetic demo fallbacks, not graph data.",
-        }
-
-    return {
-        "gene": record.get("gene", gene_name),
-        "transcripts": record.get("transcripts", []) or [],
-        "expression_levels": record.get("expression_levels", []) or [],
-        "upregulated": any(l > 0.7 for l in (record.get("expression_levels", []) or [])),
-        "downregulated": any(l < 0.3 for l in (record.get("expression_levels", []) or [])),
-        "expression_score": sum(record.get("expression_levels", []) or [0]) / max(1, len(record.get("expression_levels", []) or [])),
-        "epigenetic_markers": record.get("epigenetic_markers", []) or [],
-        "source": "BioLens Multiomics Engine",
-    }
+    from fastapi import HTTPException
+    raise HTTPException(status_code=501, detail="Validated research data unavailable.")
 
 @app.get("/multiomics/protein/{gene_name}")
 def get_proteomics(gene_name: str):
-    """Proteomics data — protein abundance, interactions, levels."""
-    query = """
-    MATCH (g:Gene {name: $gene_name})
-    OPTIONAL MATCH (g)-[:TRANSLATES_TO]->(p:Protein)
-    OPTIONAL MATCH (g)-[:TARGETED_BY]->(dr:Drug)
-    RETURN g.name as gene,
-           collect(DISTINCT p.name) as proteins,
-           collect(DISTINCT p.abundance) as abundances,
-           collect(DISTINCT dr.name) as targeted_by
-    """
-    with driver.session(database=NEO4J_DATABASE) as session:
-        result = session.run(query, gene_name=gene_name)
-        record = result.single()
-
-    if not record:
-        return {
-            "gene": gene_name,
-            "proteins": [f"{gene_name}_protein"],
-            "abundances": [0.72],
-            "protein_level": 0.72,
-            "interactions": [],
-            "targeted_by": [],
-            "degraded": True,
-            "data_origin": "synthetic_demo",
-            "warning": f"Gene '{gene_name}' was not found in Neo4j database '{NEO4J_DATABASE}'. The values above are synthetic demo fallbacks, not graph data.",
-            "source": "BioLens Multiomics Engine",
-        }
-
-    abundances = record.get("abundances", []) or []
-    return {
-        "gene": record.get("gene", gene_name),
-        "proteins": record.get("proteins", []) or [],
-        "abundances": abundances,
-        "protein_level": sum(abundances) / max(1, len(abundances)) if abundances else 0.5,
-        "interactions": [],
-        "targeted_by": record.get("targeted_by", []) or [],
-        "source": "BioLens Multiomics Engine",
-    }
+    from fastapi import HTTPException
+    raise HTTPException(status_code=501, detail="Validated research data unavailable.")
 
 @app.get("/multiomics/metabolite/{disease_name}")
 def get_metabolomics(disease_name: str):
-    """Metabolomics data — metabolites, metabolic pathways, signatures."""
-    query = """
-    MATCH (d:Disease {name: $disease_name})-[:ASSOCIATED_WITH]->(g:Gene)
-    OPTIONAL MATCH (g)-[:AFFECTS]->(met:Metabolite)
-    OPTIONAL MATCH (met)-[:PART_OF]->(pw:Pathway)
-    RETURN collect(DISTINCT met.name) as metabolites,
-           collect(DISTINCT pw.name) as pathways
-    """
-    with driver.session(database=NEO4J_DATABASE) as session:
-        result = session.run(query, disease_name=disease_name)
-        record = result.single()
-
-    metabolites = (record.get("metabolites") or []) if record else []
-    pathways = (record.get("pathways") or []) if record else []
-
-    return {
-        "disease": disease_name,
-        "metabolites": [m for m in metabolites if m],
-        "pathways": [p for p in pathways if p],
-        "signatures": ["Inflammatory", "Oxidative stress"] if "Alzheimer" in disease_name else [],
-        "source": "BioLens Multiomics Engine",
-    }
+    from fastapi import HTTPException
+    raise HTTPException(status_code=501, detail="Validated research data unavailable.")
 
 @app.get("/multiomics/epigenetic/{gene_name}")
 def get_epigenomics(gene_name: str):
-    """Epigenomics data — DNA methylation, histone modifications."""
-    return {
-        "gene": gene_name,
-        "methylation_status": "hypermethylated" if gene_name in ["APOE", "APP", "PSEN1"] else "normal",
-        "histone_modifications": ["H3K27ac", "H3K4me3"],
-        "regulatory_effect": "Silencing" if gene_name in ["APOE"] else "Active",
-        "source": "BioLens Multiomics Engine",
-    }
+    from fastapi import HTTPException
+    raise HTTPException(status_code=501, detail="Validated research data unavailable.")
 
 # ============================================================
 # FEATURE 3: MUTATION LAYER
@@ -1964,86 +1943,13 @@ def get_epigenomics(gene_name: str):
 
 @app.get("/mutations/{gene_name}")
 def get_mutations(gene_name: str):
-    """Mutation layer — shows known mutations for a gene with risk scores."""
-    query = """
-    MATCH (g:Gene {name: $gene_name})
-    OPTIONAL MATCH (m:Mutation)-[:MUTATION_OF]->(g)
-    OPTIONAL MATCH (m)-[:AFFECTS]->(p:Protein)
-    OPTIONAL MATCH (m)-[:LINKED_TO]->(d:Disease)
-    OPTIONAL MATCH (m)-[:TARGETED_BY]->(dr:Drug)
-    RETURN g.name as gene,
-           collect(DISTINCT {name: m.name, risk_score: m.risk_score, type: m.type}) as mutations,
-           collect(DISTINCT p.name) as affected_proteins,
-           collect(DISTINCT d.name) as diseases,
-           collect(DISTINCT dr.name) as drugs
-    """
-    with driver.session(database=NEO4J_DATABASE) as session:
-        result = session.run(query, gene_name=gene_name)
-        record = result.single()
-
-    # Hardcoded mutations for key genes if Neo4j doesn't have them
-    KNOWN_MUTATIONS = {
-        "APOE": [
-            {"name": "APOE4 (ε4 allele)", "risk_score": 0.85, "type": "SNP", "effect": "Major Alzheimer's risk factor. OR 3-15x for LOAD."},
-            {"name": "APOE2 (ε2 allele)", "risk_score": 0.15, "type": "SNP", "effect": "Protective against Alzheimer's. Reduced Aβ aggregation."},
-            {"name": "APOE3 (ε3 allele)", "risk_score": 0.30, "type": "SNP", "effect": "Neutral/wild-type allele. Baseline risk."},
-        ],
-        "APP": [
-            {"name": "APP Swedish (KM670/671NL)", "risk_score": 0.95, "type": "Missense", "effect": "Increases β-secretase cleavage → Aβ42 overproduction."},
-            {"name": "APP A673V", "risk_score": 0.70, "type": "Missense", "effect": "Recessive AD mutation. Enhanced aggregation."},
-        ],
-        "PSEN1": [
-            {"name": "PSEN1 E280A", "risk_score": 0.98, "type": "Missense", "effect": "Most common early-onset AD mutation. Colombian kindred."},
-            {"name": "PSEN1 L166P", "risk_score": 0.90, "type": "Missense", "effect": "Aggressive early-onset AD. Onset ~30 years."},
-        ],
-        "ACE": [
-            {"name": "ACE I/D polymorphism", "risk_score": 0.40, "type": "Indel", "effect": "Insertion/Deletion in intron 16. D allele linked to higher ACE levels."},
-        ],
-    }
-
-    gene_upper = gene_name.upper()
-    hc_mutations = KNOWN_MUTATIONS.get(gene_upper, [])
-
-    if not record or (not record.get("mutations") and not hc_mutations):
-        if hc_mutations:
-            return {
-                "gene": gene_name,
-                "mutations": hc_mutations,
-                "affected_proteins": [],
-                "diseases": [],
-                "drugs": [],
-                "source": "BioLens Mutation Database",
-            }
-        return {"gene": gene_name, "mutations": [], "affected_proteins": [], "diseases": [], "drugs": []}
-
-    db_mutations = []
-    if record:
-        raw = record.get("mutations", []) or []
-        for m in raw:
-            if m and m.get("name"):
-                db_mutations.append(m)
-    all_mutations = db_mutations if db_mutations else hc_mutations
-
-    return {
-        "gene": gene_name,
-        "mutations": all_mutations,
-        "affected_proteins": record.get("affected_proteins", []) if record else [],
-        "diseases": record.get("diseases", []) if record else [],
-        "drugs": record.get("drugs", []) if record else [],
-        "source": "BioLens Mutation Database",
-    }
+    from fastapi import HTTPException
+    raise HTTPException(status_code=501, detail="Validated research data unavailable.")
 
 @app.get("/mutations/impact/{mutation_name}")
 def get_mutation_impact(mutation_name: str):
-    """Detailed impact analysis of a specific mutation."""
-    return {
-        "mutation": mutation_name,
-        "cadd_score": 24.5,
-        "polyphen": "probably_damaging",
-        "sift": "deleterious",
-        "affected_domains": ["Kinase domain", "SH2 domain"],
-        "pathways_affected": ["JAK-STAT", "MAPK"],
-    }
+    from fastapi import HTTPException
+    raise HTTPException(status_code=501, detail="Validated research data unavailable.")
 
 # ============================================================
 # FEATURE 9: RESEARCH REPORT GENERATOR (stub — PDF in frontend)
@@ -2051,36 +1957,8 @@ def get_mutation_impact(mutation_name: str):
 
 @app.post("/report/generate")
 def generate_report(request: ReportRequest):
-    """Generate research report data (PDF rendering done in frontend)."""
-    sections = []
-
-    if request.disease_name:
-        disease_data = get_disease(request.disease_name)
-        sections.append({"type": "disease", "title": f"Disease: {request.disease_name}", "data": disease_data})
-
-    if request.drug_name:
-        drug_data = get_drug(request.drug_name)
-        sections.append({"type": "drug", "title": f"Drug: {request.drug_name}", "data": drug_data})
-
-    if request.gene_name:
-        alphafold_data = get_alphafold(request.gene_name)
-        mut_data = get_mutations(request.gene_name)
-        sections.append({"type": "gene", "title": f"Gene: {request.gene_name}", "alphafold": alphafold_data, "mutations": mut_data})
-
-    if request.include_interactions:
-        sections.append({"type": "interactions", "title": "Drug Interaction Summary", "data": "See drug interaction engine."})
-
-    if request.include_repurposing and request.disease_name:
-        repurpose_data = repurpose_drug(request.disease_name)
-        sections.append({"type": "repurposing", "title": "Drug Repurposing Candidates", "data": repurpose_data})
-
-    return {
-        "report_id": f"BIO-{hash(str(request.model_dump())) % 1000000:06d}",
-        "title": "BioLens Research Report",
-        "sections": sections,
-        "generated_at": "2026-06-18T14:00:00Z",
-        "confidence_disclaimer": "All predictions are computationally derived. For research use only.",
-    }
+    from fastapi import HTTPException
+    raise HTTPException(status_code=501, detail="Validated research data unavailable.")
 
 # ============================================================
 # FEATURE 10: GRAPH NEURAL NETWORK FOUNDATION
@@ -2092,7 +1970,7 @@ def gnn_status():
     return {
         "framework": "PyTorch Geometric",
         "model_architecture": "R-GCN (3-layer, 256 hidden dim)",
-        "ready_for_training": True,
+        "ready_for_training": False,
         "node_embeddings": "Placeholder — training infrastructure ready",
         "link_prediction": "Message-passing architecture defined",
         "drug_discovery_pipeline": "Structure prepared",
@@ -2105,8 +1983,8 @@ def get_node_embedding(node_type: str, node_id: str):
     return {
         "node_type": node_type,
         "node_id": node_id,
-        "embedding_dim": 256,
-        "embedding": [0.0] * 256,
+        "embedding_dim": None,
+        "embedding": None,
         "status": "Training required. Infrastructure ready.",
     }
 
@@ -2203,7 +2081,7 @@ def get_graph_schema():
             {"type": "REGULATED_BY", "from": "Gene", "to": "EpigeneticMarker"},
             {"type": "LINKED_TO", "from": "Mutation", "to": "Disease"},
         ],
-        "evolution_stage": "Full multiomics schema implemented",
+        "evolution_stage": "Proposed multiomics schema; partial implementation",
         "target_graph": "Disease→Gene→Transcript→Protein→Pathway→Metabolite→Mutation→Patient→Drug→Treatment",
     }
 
@@ -2220,7 +2098,7 @@ def export_graph(disease_name: str):
         "disease": disease_name,
         "nodes": data.get("nodes", []),
         "edges": data.get("edges", []),
-        "timestamp": "2026-06-18T14:00:00Z",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
 if __name__ == "__main__":

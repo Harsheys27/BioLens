@@ -424,9 +424,23 @@ function DrugCard({ drug, onSelect }: { drug: Drug; onSelect: () => void }) {
 // ============================================================
 // Explanation Panel
 // ============================================================
-function ExplanationPanel({ drug, disease, onClose }: { drug: Drug; disease: string; onClose: () => void }) {
+type SimilarDrug = {
+  drug: string;
+  similarity_score: number;
+  shared_genes: string[];
+  shared_diseases: string[];
+  gene_jaccard: number;
+  disease_jaccard: number;
+};
+
+function ExplanationPanel({ drug, disease, onClose, onSelectSimilarDrug }: { drug: Drug; disease: string; onClose: () => void; onSelectSimilarDrug: (name: string) => void }) {
   const [typed, setTyped] = useState("");
   const [drugData, setDrugData] = useState<any>(null);
+  const [similarDrugs, setSimilarDrugs] = useState<SimilarDrug[]>([]);
+  const [similarLoading, setSimilarLoading] = useState(false);
+  const [similarError, setSimilarError] = useState<string | null>(null);
+  const [similarTotalMatches, setSimilarTotalMatches] = useState(0);
+
   useEffect(() => {
     setTyped("");
     let i = 0;
@@ -449,6 +463,36 @@ function ExplanationPanel({ drug, disease, onClose }: { drug: Drug; disease: str
         console.error(err);
       });
   }, [drug]);
+
+
+  useEffect(() => {
+    let cancelled = false;
+
+    setSimilarLoading(true);
+    setSimilarError(null);
+
+    apiFetch<{ similar_drugs?: SimilarDrug[]; total_matches?: number; error?: string }>(
+      `drug_similarity/${encodeURIComponent(drug.name)}`
+    )
+      .then((data) => {
+        if (!cancelled) {
+          setSimilarDrugs(data.similar_drugs || []);
+          setSimilarTotalMatches(data.total_matches || 0);
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          setSimilarError(error.message || "Unable to load similar drugs.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setSimilarLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [drug.name]);
 
   const ciSpan = drug.ci[1] - drug.ci[0];
 
@@ -611,6 +655,137 @@ function ExplanationPanel({ drug, disease, onClose }: { drug: Drug; disease: str
 
   </div>
 </div>
+
+          {/* Similar Drugs */}
+          <section className="glass rounded-lg p-4 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-[10px] font-mono tracking-widest text-[color:var(--bio-cyan)]">
+                  KNOWLEDGE GRAPH DISCOVERY
+                </div>
+                <h4 className="font-mono text-lg text-glow-green mt-1">
+                  SIMILAR DRUGS
+                </h4>
+              </div>
+              <span className="text-[10px] font-mono text-[color:var(--muted-foreground)]">
+                {similarTotalMatches} MATCHES
+              </span>
+            </div>
+
+            <p className="text-xs text-[color:var(--muted-foreground)] leading-relaxed">
+              Candidates ranked using shared gene targets (70%) and disease
+              associations (30%), calculated from Jaccard similarity.
+            </p>
+
+            {similarLoading && (
+              <div className="py-6 text-center font-mono text-xs text-[color:var(--bio-cyan)]">
+                ANALYSING BIOLOGICAL OVERLAP...
+              </div>
+            )}
+
+            {similarError && (
+              <div className="text-xs font-mono text-red-400 p-3 border border-red-500/30 rounded">
+                {similarError}
+              </div>
+            )}
+
+            {!similarLoading && !similarError && similarDrugs.length === 0 && (
+              <div className="text-xs font-mono text-[color:var(--muted-foreground)] py-5 text-center">
+                No similar drug candidates found in the knowledge graph.
+              </div>
+            )}
+
+            {!similarLoading && similarDrugs.map((item) => (
+              <button
+                key={item.drug}
+                type="button"
+                onClick={() => onSelectSimilarDrug(item.drug)}
+                className="w-full text-left glass rounded-md p-3 border border-[color:var(--bio-cyan)]/20 hover:border-[color:var(--bio-cyan)]/70 hover:bg-[color:var(--bio-cyan)]/5 transition-all"
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <span className="font-mono text-sm text-[color:var(--bio-green)]">
+                    {item.drug}
+                  </span>
+                  <span className="font-mono text-sm text-[color:var(--bio-cyan)]">
+                    {Math.round(item.similarity_score * 100)}%
+                  </span>
+                </div>
+
+                <div className="h-1.5 bg-black/40 rounded-full mt-3 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-green-400 to-cyan-400"
+                    style={{
+                      width: `${Math.max(0, Math.min(100, item.similarity_score * 100))}%`,
+                    }}
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 mt-3">
+                  <div>
+                    <div className="text-[9px] font-mono tracking-wider text-[color:var(--bio-cyan)]">
+                      GENE OVERLAP
+                    </div>
+                    <div className="text-xs font-mono mt-1 text-white">
+                      {Math.round(item.gene_jaccard * 100)}%
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[9px] font-mono tracking-wider text-[color:var(--bio-cyan)]">
+                      DISEASE OVERLAP
+                    </div>
+                    <div className="text-xs font-mono mt-1 text-white">
+                      {Math.round(item.disease_jaccard * 100)}%
+                    </div>
+                  </div>
+                </div>
+
+                {item.shared_genes.length > 0 && (
+                  <div className="mt-3">
+                    <div className="text-[9px] font-mono text-[color:var(--bio-cyan)] mb-2">
+                      SHARED GENES
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {item.shared_genes.slice(0, 6).map((gene) => (
+                        <span
+                          key={gene}
+                          className="text-[9px] font-mono px-2 py-1 rounded border border-yellow-500/30 text-yellow-300"
+                        >
+                          {gene}
+                        </span>
+                      ))}
+                      {item.shared_genes.length > 6 && (
+                        <span className="text-[9px] text-[color:var(--muted-foreground)]">
+                          +{item.shared_genes.length - 6} more
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {item.shared_diseases.length > 0 && (
+                  <div className="mt-3">
+                    <div className="text-[9px] font-mono text-[color:var(--bio-cyan)] mb-2">
+                      SHARED DISEASES
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {item.shared_diseases.slice(0, 3).map((name) => (
+                        <span
+                          key={name}
+                          className="text-[9px] font-mono px-2 py-1 rounded border border-pink-500/30 text-pink-300"
+                        >
+                          {name}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="text-[9px] font-mono text-[color:var(--bio-cyan)] mt-3 text-right">
+                  EXPLORE DRUG ↗
+                </div>
+              </button>
+            ))}
+          </section>
 
           {/* Narrative */}
           <div>
@@ -968,7 +1143,12 @@ function BioLensPage() {
 <BioFooter />
 
       {drugObj && disease && (
-        <ExplanationPanel drug={drugObj} disease={disease} onClose={() => setSelectedDrug(null)} />
+        <ExplanationPanel
+          drug={drugObj}
+          disease={disease}
+          onClose={() => setSelectedDrug(null)}
+          onSelectSimilarDrug={(name) => setSelectedDrug(name)}
+        />
       )}
 
       {selectedGene && (

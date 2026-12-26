@@ -48,3 +48,10 @@ neo4j/backups/
 CV.md
 RESUME.md
 README.conflict-backup.md
+
+*.py.pre-*
+__pycache__/
+*.pyc
+.env
+.env.local
+.output/
