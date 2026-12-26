@@ -470,8 +470,8 @@ def test_neo4j():
 def get_disease(name: str):
     query = """
     MATCH (d:Disease {name:$name})
-    OPTIONAL MATCH (d)-[:VERIFIED_ASSOCIATED_WITH]->(g:Gene)
-    OPTIONAL MATCH (g)-[:VERIFIED_TARGETED_BY]->(dr:Drug)
+    OPTIONAL MATCH (d)-[:ASSOCIATED_WITH|VERIFIED_ASSOCIATED_WITH]->(g:Gene)
+    OPTIONAL MATCH (g)-[:TARGETED_BY|VERIFIED_TARGETED_BY]->(dr:Drug)
     RETURN d,g,dr
     """
     genes = set()
@@ -521,8 +521,8 @@ def get_disease(name: str):
 def get_drug(drug_name: str):
     query = """
     MATCH (dr:Drug {name:$drug_name})
-    OPTIONAL MATCH (g:Gene)-[:VERIFIED_TARGETED_BY]->(dr)
-    OPTIONAL MATCH (d:Disease)-[:VERIFIED_ASSOCIATED_WITH]->(g)
+    OPTIONAL MATCH (g:Gene)-[:TARGETED_BY|VERIFIED_TARGETED_BY]->(dr)
+    OPTIONAL MATCH (d:Disease)-[:ASSOCIATED_WITH|VERIFIED_ASSOCIATED_WITH]->(g)
     RETURN
     dr.name as drug,
     dr.mechanism as mechanism,
