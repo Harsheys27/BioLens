@@ -79,7 +79,7 @@
     background-color: var(--color-background);
     color: var(--color-foreground);
     font-family: var(--font-sans);
-    cursor: none;
+    cursor: auto;
   }
   h1, h2, h3, h4 {
     letter-spacing: 0.15em;

@@ -270,7 +270,72 @@ export default function ResearchAgentPanel({
 
               {/* Candidate Drugs */}
               <Section title="💊 CANDIDATE DRUGS" delay={400}>
-                {result.candidate_drugs?.length > 0 ? (
+
+<div className="mb-4 rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-4">
+  <div className="mb-2 text-xs font-semibold uppercase tracking-widest text-emerald-500">
+    Evidence provenance
+  </div>
+  <p className="text-xs opacity-70">
+    Open Targets disease associations and ChEMBL drug mechanisms.
+    Research hypotheses only. Clinical efficacy and safety are not established.
+  </p>
+  {(result.candidate_drugs ?? []).flatMap((drug: any) =>
+    (drug.target_evidence ?? []).map((ev: any, i: number) => (
+      <div
+        key={`${drug.drug}-${ev.mechanism_id}-${i}`}
+        className="mt-3 rounded-lg border border-current/10 p-3"
+      >
+        <div className="text-sm font-semibold">
+          {drug.drug} — {ev.gene}
+        </div>
+        <div className="mt-1 text-xs opacity-70">
+          Mechanism: {ev.action_type ?? "Not assessed"}
+        </div>
+        <div className="mt-1 text-xs opacity-70">
+          Open Targets association score: {
+            typeof ev.association_score === "number"
+              ? ev.association_score.toFixed(4)
+              : "Unavailable"
+          }
+        </div>
+        <div className="mt-2 flex flex-wrap gap-3 text-xs">
+          {ev.chembl_id && (
+            <a
+              href={`https://www.ebi.ac.uk/chembl/explore/compound/${encodeURIComponent(ev.chembl_id)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-emerald-500 underline"
+            >
+              ChEMBL: {ev.chembl_id}
+            </a>
+          )}
+          {ev.ensembl_id && (
+            <a
+              href={`https://platform.opentargets.org/target/${encodeURIComponent(ev.ensembl_id)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-emerald-500 underline"
+            >
+              Open Targets: {ev.ensembl_id}
+            </a>
+          )}
+          {ev.uniprot_accession && (
+            <a
+              href={`https://www.uniprot.org/uniprotkb/${encodeURIComponent(ev.uniprot_accession)}/entry`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-emerald-500 underline"
+            >
+              UniProt: {ev.uniprot_accession}
+            </a>
+          )}
+        </div>
+      </div>
+    ))
+  )}
+</div>
+
+{result.candidate_drugs?.length > 0 ? (
                   <div className="space-y-2">
                     {result.candidate_drugs.map((drug: any, i: number) => (
                       <div
@@ -307,10 +372,10 @@ export default function ResearchAgentPanel({
                         </div>
                         <div className="shrink-0 text-right">
                           <div className="font-mono text-xl text-glow-cyan">
-                            {Math.round(drug.score * 100)}%
+                            {drug.graph_link_count ?? 0}
                           </div>
                           <div className="font-mono text-[9px] text-[color:var(--muted-foreground)]">
-                            confidence
+                            linked genes
                           </div>
                         </div>
                       </div>
@@ -326,7 +391,7 @@ export default function ResearchAgentPanel({
 
               {/* Confidence Scores */}
               {result.confidence_scores?.length > 0 && (
-                <Section title="📊 CONFIDENCE SCORES" delay={600}>
+                <Section title="📊 HEURISTIC RANKING SCORES" delay={600}>
                   <div className="space-y-2">
                     {result.confidence_scores.map((cs: any, i: number) => (
                       <div key={i} className="flex items-center gap-3">
@@ -488,7 +553,10 @@ export default function ResearchAgentPanel({
               </Section>
 
               {/* Supporting Papers */}
-              <Section title="📚 SUPPORTING PAPERS" delay={1600}>
+              <Section title="📚 DATABASE SEARCH REFERENCES" delay={1600}>
+                <div className="font-mono text-[10px] text-yellow-300 mb-3">
+                  Database search links are references, not retrieved or verified papers.
+                </div>
                 {result.papers?.length > 0 ? (
                   <div className="space-y-2 max-h-[400px] overflow-y-auto">
                     {result.papers.map((paper: any, i: number) => (
@@ -521,13 +589,13 @@ export default function ResearchAgentPanel({
                   </div>
                 ) : (
                   <div className="font-mono text-xs text-[color:var(--muted-foreground)]">
-                    No papers retrieved.
+                    No individually retrieved papers. Database search references may still be available.
                   </div>
                 )}
               </Section>
 
               {/* Citations */}
-              <Section title="📝 CITATIONS & REFERENCES" delay={1800}>
+              <Section title="📝 DATABASE REFERENCES" delay={1800}>
                 {result.citations?.length > 0 ? (
                   <div className="space-y-1 max-h-[300px] overflow-y-auto">
                     {result.citations.map((cite: string, i: number) => (
@@ -569,10 +637,10 @@ export default function ResearchAgentPanel({
                   </div>
                   <div className="flex gap-2 mt-2 flex-wrap">
                     <span className="text-[10px] font-mono text-[color:var(--bio-cyan)]">
-                      Sources: {result.literature_summary.source_count}
+                      Retrieved papers: {result.literature_summary.actual_paper_count ?? result.literature_summary.source_count}
                     </span>
                     <span className="text-[10px] font-mono text-[color:var(--bio-cyan)]">
-                      Citations: {result.literature_summary.citation_count}
+                      Database references: {result.literature_summary.database_reference_count ?? result.literature_summary.citation_count}
                     </span>
                   </div>
                 </Section>

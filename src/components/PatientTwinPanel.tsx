@@ -100,11 +100,15 @@ export default function PatientTwinPanel({ onClose }: PatientTwinProps) {
                 <div className="text-[10px] font-mono text-[color:var(--bio-cyan)] mb-2">DIGITAL TWIN ID: {result.digital_twin_id}</div>
                 <div className="flex items-center gap-3">
                   <div className="text-3xl font-mono" style={{ color: riskColor(result.risk_profile.overall_risk.level) }}>
-                    {result.risk_profile.overall_risk.score.toFixed(2)}
+                    {typeof result.risk_profile.overall_risk.score === "number"
+      ? result.risk_profile.overall_risk.score.toFixed(2)
+      : "N/A"}
                   </div>
                   <div>
                     <div className="font-mono text-sm" style={{ color: riskColor(result.risk_profile.overall_risk.level) }}>
-                      {result.risk_profile.overall_risk.level.toUpperCase()} RISK
+                      {result.risk_profile.overall_risk.level === "unavailable"
+      ? "NOT ASSESSED"
+      : result.risk_profile.overall_risk.level.toUpperCase() + " RISK"}
                     </div>
                     <div className="text-xs font-mono text-[color:var(--muted-foreground)]">{result.risk_profile.explanation}</div>
                   </div>
